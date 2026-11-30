@@ -5,6 +5,8 @@ Covers: american-carbon-registry (ACR), art-trees (ART),
 All tests use real sample data loaded from tests/data/ via conftest fixtures.
 """
 
+import json
+import re
 from unittest.mock import patch
 
 import numpy as np
@@ -19,6 +21,7 @@ from offsets_db_data.apx import (
     process_apx_projects,
     strip_project_id_padding,
 )
+from offsets_db_data.common import GREENTRACE_PROJECT_URLS_UPATH
 from offsets_db_data.models import credit_without_id_schema, project_schema
 
 # ── determine_transaction_type ─────────────────────────────────────────────────
@@ -100,32 +103,52 @@ def test_greentrace_project_files_get_a_status_for_each_registry(
 # ── add_project_url ────────────────────────────────────────────────────────────
 
 
-def test_add_project_url(subtests, raw_acr_projects, raw_art_projects, raw_car_projects):
+GREENTRACE = 'https://greentrace.ice.com'
+
+
+def test_add_project_url_looks_up_greentrace_and_builds_car(subtests):
     cases = [
         (
             'american-carbon-registry',
-            raw_acr_projects.rename(columns={'Project Id': 'project_id'}),
-            'https://acr2.apx.com/mymodule/reg/prjView.asp?id1=',
+            {
+                'ACR937': f'{GREENTRACE}/acr/projects/registry/ACR_REGISTRY/project/P2323C9VN425',
+                'ACR99999': None,
+            },
         ),
         (
             'art-trees',
-            raw_art_projects.rename(columns={'Project Id': 'project_id'}),
-            'https://art.apx.com/mymodule/reg/prjView.asp?id1=',
+            {
+                'ART101': f'{GREENTRACE}/art/projects/registry/ART_REGISTRY/project/P2423CAAHX25',
+                'ART99999': None,
+            },
         ),
         (
             'climate-action-reserve',
-            raw_car_projects.rename(columns={'Project ID': 'project_id'}),
-            'https://thereserve2.apx.com/mymodule/reg/prjView.asp?id1=',
+            {'CAR1234': 'https://thereserve2.apx.com/mymodule/reg/prjView.asp?id1=1234'},
         ),
     ]
-    for registry, df, expected_base in cases:
+    for registry, expected in cases:
         with subtests.test(registry=registry):
-            result = add_project_url(df.copy(), registry_name=registry)
-            assert 'project_url' in result.columns
-            assert result['project_url'].str.startswith(expected_base).all()
-            # Suffix is the numeric portion after the 3-char registry prefix
-            suffix = result['project_url'].str.removeprefix(expected_base)
-            assert suffix.str.isnumeric().all()
+            df = pd.DataFrame({'project_id': list(expected)})
+            result = add_project_url(df, registry_name=registry)
+            urls = result['project_url'].astype(object).where(result['project_url'].notna(), None)
+            assert dict(zip(result['project_id'], urls)) == expected
+
+
+def test_greentrace_project_urls_have_unpadded_ids_and_greentrace_pages():
+    urls = json.loads(GREENTRACE_PROJECT_URLS_UPATH.read_text())
+    bad = {
+        project_id: url
+        for project_id, url in urls.items()
+        if not re.fullmatch(r'(ACR|ART)[1-9]\d*', project_id)
+        or not re.fullmatch(
+            rf'{GREENTRACE}/{project_id[:3].lower()}/projects/registry/'
+            rf'{project_id[:3]}_REGISTRY/project/P[0-9A-Z]+',
+            url,
+        )
+    }
+    assert urls
+    assert bad == {}, 'regenerate with scripts/extract-greentrace-project-urls.py'
 
 
 def test_add_project_url_invalid_registry(raw_acr_projects):
@@ -295,7 +318,7 @@ def test_greentrace_art_files_give_unpadded_project_ids_that_join(
 
     assert not projects['project_id'].str.match(r'[A-Z]+0').any()
     assert set(credits['project_id']) <= set(projects['project_id'])
-    assert not projects['project_url'].str.contains('id1=0').any()
+    assert projects['project_url'].notna().all()
 
 
 # ── process_apx_projects ───────────────────────────────────────────────────────

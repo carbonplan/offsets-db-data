@@ -206,6 +206,7 @@ The transform still uses the APX functions (`process_apx_credits` and `process_a
 - Repeated rows: a row repeated in a report with serial numbers names the same credits twice, so we count it once.
 - Project status: we combine `Project Status` and `Project Listing Status` through the table `GREENTRACE_STATUS`. A pair that isn't in the table is `unknown`.
 - Issuances: for ACR we count `Total Credits Issued`, which includes the buffer pool. For ART we count `Total Credits Issued to Project Developer`, which doesn't. This matches what we counted from APX.
+- Project URLs: Greentrace's project pages use an internal key, not the project ID, and the exports don't include it. We look each URL up in `configs/greentrace-project-urls.json`, which `scripts/extract-greentrace-project-urls.py` makes from a spreadsheet of project IDs and URLs. A project missing from it has no URL, and the transform prints which ones.
 
 ### Cercarbono
 

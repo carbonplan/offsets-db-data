@@ -1,3 +1,5 @@
+import json
+
 import numpy as np  # noqa: F401
 import pandas as pd
 import pandas_flavor as pf
@@ -5,6 +7,7 @@ import pandas_flavor as pf
 from offsets_db_data.common import (
     BERKELEY_PROJECT_TYPE_UPATH,
     CREDIT_SCHEMA_UPATH,
+    GREENTRACE_PROJECT_URLS_UPATH,
     PROJECT_SCHEMA_UPATH,
     load_column_mapping,
     load_inverted_protocol_mapping,
@@ -184,16 +187,20 @@ def harmonize_greentrace_status(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-# TODO: update project url
 @pf.register_dataframe_method
 def add_project_url(df: pd.DataFrame, *, registry_name: str) -> pd.DataFrame:
     """
     Add a project URL to each record in the DataFrame based on the registry name and project ID.
 
+    Greentrace's project pages for ACR and ART use an internal key, not the project ID, so their
+    URLs come from configs/greentrace-project-urls.json (see
+    scripts/extract-greentrace-project-urls.py). A project missing from it gets no URL. Climate
+    Action Reserve URLs are built from the project ID.
+
     Parameters
     ----------
     df : pd.DataFrame
-        Input DataFrame containing project data.
+        Input DataFrame containing project data, with unpadded project IDs ('ACR731').
     registry_name : str
         Name of the registry ('american-carbon-registry', 'climate-action-reserve', 'art-trees').
 
@@ -203,17 +210,17 @@ def add_project_url(df: pd.DataFrame, *, registry_name: str) -> pd.DataFrame:
         DataFrame with a new 'project_url' column, containing URLs for each project.
     """
 
-    # TODO(Grayson): ACR and ART project pages moved to Greentrace; replace these APX URLs.
-    if registry_name == 'american-carbon-registry':
-        base = 'https://acr2.apx.com/mymodule/reg/prjView.asp?id1='
-    elif registry_name == 'climate-action-reserve':
-        base = 'https://thereserve2.apx.com/mymodule/reg/prjView.asp?id1='
-    elif registry_name == 'art-trees':
-        base = 'https://art.apx.com/mymodule/reg/prjView.asp?id1='
+    if registry_name in GREENTRACE_REGISTRIES:
+        urls = json.loads(GREENTRACE_PROJECT_URLS_UPATH.read_text())
+        df['project_url'] = df['project_id'].map(urls)
+        if missing := sorted(df.loc[df['project_url'].isna(), 'project_id']):
+            print(f'{registry_name}: {len(missing)} projects have no Greentrace URL: {missing}')
+        return df
 
-    else:
+    if registry_name != 'climate-action-reserve':
         raise ValueError(f'Unknown registry name: {registry_name}')
 
+    base = 'https://thereserve2.apx.com/mymodule/reg/prjView.asp?id1='
     df['project_url'] = base + df['project_id'].str[3:]
     return df
 
