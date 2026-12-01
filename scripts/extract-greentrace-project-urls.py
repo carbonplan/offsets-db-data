@@ -63,7 +63,7 @@ def main() -> None:
         print(f'{sheet}: {len(df)} projects')
 
     ordered = dict(sorted(urls.items(), key=lambda item: (item[0][:3], int(item[0][3:]))))
-    args.output.write_text(json.dumps(ordered, indent=1) + '\n')
+    args.output.write_text(json.dumps(ordered, indent=2) + '\n')
     print(f'Wrote {len(ordered)} project URLs to {args.output}')
 
 
