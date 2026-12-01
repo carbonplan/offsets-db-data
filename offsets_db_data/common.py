@@ -19,6 +19,9 @@ TYPE_CATEGORY_MAPPING_UPATH = (
     upath.UPath(__file__).parents[0] / 'configs' / 'type-category-mapping.json'
 )
 
+GREENTRACE_PROJECT_URLS_UPATH = (
+    upath.UPath(__file__).parents[0] / 'configs' / 'greentrace-project-urls.json'
+)
 BERKELEY_PROJECT_TYPE_UPATH = (
     upath.UPath(__file__).parents[0] / 'configs' / 'berkeley-project-types.json'
 )

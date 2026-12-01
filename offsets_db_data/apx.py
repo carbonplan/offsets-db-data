@@ -1,3 +1,5 @@
+import json
+
 import numpy as np  # noqa: F401
 import pandas as pd
 import pandas_flavor as pf
@@ -5,6 +7,7 @@ import pandas_flavor as pf
 from offsets_db_data.common import (
     BERKELEY_PROJECT_TYPE_UPATH,
     CREDIT_SCHEMA_UPATH,
+    GREENTRACE_PROJECT_URLS_UPATH,
     PROJECT_SCHEMA_UPATH,
     load_column_mapping,
     load_inverted_protocol_mapping,
@@ -46,6 +49,21 @@ def determine_transaction_type(df: pd.DataFrame, *, download_type: str) -> pd.Da
 
 
 @pf.register_dataframe_method
+def strip_project_id_padding(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Remove the zeros Greentrace puts in front of project numbers: 'ACR0731' becomes 'ACR731'.
+
+    APX, the ARB data, the Berkeley project types and OffsetsDB all use the unpadded IDs.
+    """
+    df['project_id'] = df['project_id'].str.replace(r'^([A-Z]+)0+(?=\d)', r'\1', regex=True)
+    return df
+
+
+# TODO(Grayson): two questions about ACR and ART credits from Greentrace:
+#   ACR issuances count the buffer pool and ART's don't, as the APX pipeline did. Keep that?
+#   ACR cancellations add 57 REMOVAL_FROM_REGISTRY rows from May 1, 2012 (3,090,744 credits)
+#     that APX left out. Count them as cancellations?
+@pf.register_dataframe_method
 def process_apx_credits(
     df: pd.DataFrame,
     *,
@@ -77,6 +95,12 @@ def process_apx_credits(
 
     df = df.copy()
 
+    # Greentrace exports can repeat a row. A serial number names one block of credits, so a
+    # repeated row with serial numbers is the same credits twice. APX issuances have no serial
+    # numbers, and two identical rows there can be two issuances, so those are kept.
+    if 'Credit Serial Numbers' in df:
+        df = df[~(df.duplicated() & df['Credit Serial Numbers'].notna())]
+
     column_mapping = load_column_mapping(
         registry_name=registry_name, download_type=download_type, mapping_path=CREDIT_SCHEMA_UPATH
     )
@@ -87,9 +111,11 @@ def process_apx_credits(
         df.set_registry(registry_name=registry_name)
         .determine_transaction_type(download_type=download_type)
         .rename(columns=columns)
+        .strip_project_id_padding()
     )
 
-    # split the date and time and keeping only the date. this helps with the inconsistency in the date format
+    # APX dates mix formats ('5/27/2026 8:50:10 PM', '11/16/2011'), so keep the part before the
+    # time. Greentrace's ISO timestamps ('2026-05-27T20:50:10Z') have no space and pass unchanged.
     data['transaction_date'] = data['transaction_date'].str.split().str[0]
 
     data = data.convert_to_datetime(columns=['transaction_date'])
@@ -116,39 +142,49 @@ def process_apx_credits(
     return data
 
 
-def harmonize_acr_status(row: pd.Series) -> str:
-    """Derive single project status for CAR and ACR projects
+GREENTRACE_REGISTRIES = {'american-carbon-registry', 'art-trees'}
 
-    Raw CAR and ACR data has two status columns -- one for compliance status, one for voluntary.
-    Handle and harmonize.
+# Status for each (Project Status, Project Listing Status) pair in ACR and ART's Greentrace
+# exports. Most pairs carry a label of the APX status table these replace; None is an empty
+# listing status.
+# TODO(Grayson): confirm 'Inactive' as completed, and fill in the placeholders.
+GREENTRACE_STATUS = {
+    # labels of the APX table
+    ('Active', 'Listed'): 'listed',
+    ('Active', 'Registered'): 'registered',
+    ('Active', 'Listed - Active ARB Project'): 'active',
+    ('Active', 'Listed - Proposed Project'): 'listed',
+    ('Active', 'Listed - Active Registry Project'): 'listed',
+    ('Transferred', 'Transferred ARB Project'): 'active',
+    ('Completed', None): 'completed',
+    ('Canceled', None): 'canceled',
+    ('Terminated', None): 'completed',
+    # the status most of these projects had in the June 2026 release
+    ('Inactive', None): 'completed',
+    # placeholders
+    ('Active', 'Listed - Active ECY Project'): 'unknown',
+    ('Active', 'Listed - Active Registry Renewal'): 'unknown',
+    ('Canceled', 'Registered'): 'unknown',
+    ('Completed', 'Registered'): 'unknown',
+}
 
-    Parameters
-    ----------
-    row : pd.Series
-        A row from a pandas DataFrame
 
-    Returns
-    -------
-    value : str
-        The status of the project
+@pf.register_dataframe_method
+def harmonize_greentrace_status(df: pd.DataFrame) -> pd.DataFrame:
     """
-    if row['Compliance Program Status (ARB or Ecology)'] == 'Not ARB or Ecology Eligible':
-        return row['Voluntary Status'].lower()
-    ACR_COMPLIANCE_STATE_MAP = {
-        'Listed - Active ARB Project': 'active',
-        'ARB Completed': 'completed',
-        'ARB Inactive': 'completed',
-        'Listed - Proposed Project': 'listed',
-        'Listed - Active Registry Project': 'listed',
-        'ARB Terminated': 'completed',
-        'Submitted': 'listed',
-        'Transferred ARB or Ecology Project': 'active',
-        'Listed – Active ARB Project': 'active',
-    }
-
-    return ACR_COMPLIANCE_STATE_MAP.get(
-        row['Compliance Program Status (ARB or Ecology)'], 'unknown'
+    Set 'status' from Greentrace's 'Project Status' and 'Project Listing Status' columns through
+    GREENTRACE_STATUS. A pair that isn't in the table is 'unknown'.
+    """
+    listings = (
+        df['Project Listing Status']
+        .astype(object)
+        .where(df['Project Listing Status'].notna(), None)
     )
+    df['status'] = [
+        GREENTRACE_STATUS.get((status, listing), 'unknown')
+        for status, listing in zip(df['Project Status'], listings)
+    ]
+    return df
 
 
 @pf.register_dataframe_method
@@ -156,10 +192,15 @@ def add_project_url(df: pd.DataFrame, *, registry_name: str) -> pd.DataFrame:
     """
     Add a project URL to each record in the DataFrame based on the registry name and project ID.
 
+    Greentrace's project pages for ACR and ART use an internal key, not the project ID, so their
+    URLs come from configs/greentrace-project-urls.json (see
+    scripts/extract-greentrace-project-urls.py). A project missing from it gets no URL. Climate
+    Action Reserve URLs are built from the project ID.
+
     Parameters
     ----------
     df : pd.DataFrame
-        Input DataFrame containing project data.
+        Input DataFrame containing project data, with unpadded project IDs ('ACR731').
     registry_name : str
         Name of the registry ('american-carbon-registry', 'climate-action-reserve', 'art-trees').
 
@@ -169,16 +210,17 @@ def add_project_url(df: pd.DataFrame, *, registry_name: str) -> pd.DataFrame:
         DataFrame with a new 'project_url' column, containing URLs for each project.
     """
 
-    if registry_name == 'american-carbon-registry':
-        base = 'https://acr2.apx.com/mymodule/reg/prjView.asp?id1='
-    elif registry_name == 'climate-action-reserve':
-        base = 'https://thereserve2.apx.com/mymodule/reg/prjView.asp?id1='
-    elif registry_name == 'art-trees':
-        base = 'https://art.apx.com/mymodule/reg/prjView.asp?id1='
+    if registry_name in GREENTRACE_REGISTRIES:
+        urls = json.loads(GREENTRACE_PROJECT_URLS_UPATH.read_text())
+        df['project_url'] = df['project_id'].map(urls)
+        if missing := sorted(df.loc[df['project_url'].isna(), 'project_id']):
+            print(f'{registry_name}: {len(missing)} projects have no Greentrace URL: {missing}')
+        return df
 
-    else:
+    if registry_name != 'climate-action-reserve':
         raise ValueError(f'Unknown registry name: {registry_name}')
 
+    base = 'https://thereserve2.apx.com/mymodule/reg/prjView.asp?id1='
     df['project_url'] = base + df['project_id'].str[3:]
     return df
 
@@ -215,15 +257,15 @@ def process_apx_projects(
     inverted_protocol_mapping = load_inverted_protocol_mapping()
     protocol_mapping = load_protocol_mapping()
     type_category_mapping = load_type_category_mapping()
-    data = df.rename(columns=inverted_column_mapping)
+    data = df.rename(columns=inverted_column_mapping).strip_project_id_padding()
     if registry_name == 'art-trees':
         data['protocol'] = [['art-trees']] * len(data)
 
     else:
         data = data.map_protocol(inverted_protocol_mapping=inverted_protocol_mapping)
 
-    if registry_name == 'american-carbon-registry':
-        data['status'] = data.apply(harmonize_acr_status, axis=1)
+    if registry_name in GREENTRACE_REGISTRIES:
+        data = data.harmonize_greentrace_status()
     else:
         data = data.harmonize_status_codes()
 
